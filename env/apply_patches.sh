@@ -42,6 +42,7 @@ TABLE=(
   "nextpnr-xilinx-usp-fasm.patch         : .                                                        : 0 : patch"
   "bbaexport-rapidwright-2026.patch      : .                                                        : 0 : patch"
   "nextpnr-xilinx-usp-router2-pip-avail.patch : nextpnr-xilinx                                    : 0 : patch"
+  "nextpnr-xilinx-pr.patch               : nextpnr-xilinx                                           : 0 : patch-new"
 )
 
 DRY=0; [ "${1:-}" = "--dry-run" ] && DRY=1
@@ -74,6 +75,37 @@ fail=0; applied=0; already=0
 
 # The +++ paths a patch writes, with `strip` leading components removed.
 targets() { sed -n 's/^+++ //p' "$1" | sed 's/\t.*//' | cut -d/ -f$(( $2 + 1 ))-; }
+# The ones it creates (--- /dev/null). Only a "patch-new" row may create files,
+# and it must still modify at least one that exists, so the root is anchored.
+created() { awk '/^--- \/dev\/null/{n=1;next} n&&/^\+\+\+ /{sub(/^\+\+\+ /,"");sub(/\t.*/,"");print} {n=0}' "$1" | cut -d/ -f$(( $2 + 1 ))-; }
+
+# "Already applied" has to be judged on the stack, not patch by patch: when a
+# later patch edits lines an earlier one added (nextpnr-xilinx-pr.patch does,
+# in arch.h and fasm.cc), the earlier one no longer reverses against the final
+# tree alone. So copy every target file to a scratch tree and peel the patches
+# off newest first; each one that comes off cleanly was applied.
+STAGE=$(mktemp -d); trap 'rm -rf "$STAGE"' EXIT
+declare -A ALREADY
+for row in "${TABLE[@]}"; do
+  IFS=: read -r pf dir strip tool <<<"$row"
+  pf=$(echo "$pf" | xargs); dir=$(echo "$dir" | xargs); strip=$(echo "$strip" | xargs)
+  [ -f "$ROOT/patches/$pf" ] || continue
+  while read -r t; do
+    [ -n "$t" ] && [ -f "$ROOT/$dir/$t" ] && [ ! -e "$STAGE/$dir/$t" ] || continue
+    mkdir -p "$STAGE/$dir/$(dirname "$t")" && cp "$ROOT/$dir/$t" "$STAGE/$dir/$t"
+  done < <(targets "$ROOT/patches/$pf" "$strip")
+done
+for (( i=${#TABLE[@]}-1; i>=0; i-- )); do
+  IFS=: read -r pf dir strip tool <<<"${TABLE[$i]}"
+  pf=$(echo "$pf" | xargs); dir=$(echo "$dir" | xargs)
+  strip=$(echo "$strip" | xargs); tool=$(echo "$tool" | xargs)
+  [ -f "$ROOT/patches/$pf" ] && [ -d "$STAGE/$dir" ] || continue
+  [ "$tool" = git ] && continue   # submodule hunks need the real repo; judged below
+  if patch -d "$STAGE/$dir" -p"$strip" -R --dry-run --force --silent < "$ROOT/patches/$pf" >/dev/null 2>&1; then
+    patch -d "$STAGE/$dir" -p"$strip" -R --force --silent < "$ROOT/patches/$pf" >/dev/null 2>&1
+    ALREADY[$pf]=1
+  fi
+done
 
 for row in "${TABLE[@]}"; do
   IFS=: read -r pf dir strip tool <<<"$row"
@@ -85,12 +117,15 @@ for row in "${TABLE[@]}"; do
 
   # Precondition: this patch only MODIFIES, so every target must already be there.
   # /dev/null is how a patch spells "delete"; nothing here does that, but allow it.
-  missing=""
+  missing=""; existing=0
+  new=""; [ "$tool" = patch-new ] && new=$(created "$patch_path" "$strip")
   while read -r t; do
     [ -z "$t" ] && continue
     [ "$t" = "dev/null" ] && continue
-    [ -e "$ROOT/$dir/$t" ] || missing="$missing $t"
+    if [ -n "$new" ] && grep -qxF "$t" <<<"$new"; then continue; fi
+    if [ -e "$ROOT/$dir/$t" ]; then existing=$((existing+1)); else missing="$missing $t"; fi
   done < <(targets "$patch_path" "$strip")
+  [ "$existing" -gt 0 ] || missing="$missing (no existing file at all)"
   if [ -n "$missing" ]; then
     printf '  WRONG    %-45s %s lacks:%s\n' "$pf" "$dir" "$(echo $missing | cut -c1-70)"
     fail=1; continue
@@ -106,7 +141,7 @@ for row in "${TABLE[@]}"; do
     doit()    { patch -d "$ROOT/$dir" -p"$strip" --forward --silent < "$patch_path"; }
   fi
 
-  if reverse 2>/dev/null; then
+  if [ -n "${ALREADY[$pf]:-}" ] || reverse 2>/dev/null; then
     printf '  already  %-45s %s\n' "$pf" "$dir"; already=$((already+1)); continue
   fi
   if ! forward 2>/dev/null; then

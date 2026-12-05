@@ -1,0 +1,924 @@
+--- xilinx/arch.h.orig
++++ xilinx/arch.h
+@@ -905,6 +905,8 @@
+         if (usp_bel_hard_unavail(bel))
+             return false;
+         NPNR_ASSERT(bel != BelId());
++        if (pr_mode && !prTileOk(bel.tile) && !getBelType(bel).in(id_PSEUDO_GND, id_PSEUDO_VCC))
++            return false;
+         return tileStatus[bel.tile].boundcells[bel.index] == nullptr;
+     }
+ 
+@@ -1226,7 +1228,7 @@
+     bool checkPipAvail(PipId pip) const
+     {
+         NPNR_ASSERT(pip != PipId());
+-        if (usp_pip_hard_unavail(pip))
++        if (usp_pip_hard_unavail(pip) || !prPipOk(pip))
+             return false;
+         return pip_to_net.find(pip) == pip_to_net.end() || pip_to_net.at(pip) == nullptr;
+     }
+@@ -1238,7 +1240,7 @@
+     bool checkPipAvailForNet(PipId pip, const NetInfo *net) const override
+     {
+         NPNR_ASSERT(pip != PipId());
+-        if (usp_pip_hard_unavail(pip))
++        if (usp_pip_hard_unavail(pip) || !prPipOk(pip))
+             return false;
+         NetInfo *bound_net = getBoundPipNet(pip);
+         return bound_net == nullptr || bound_net == net;
+@@ -1617,6 +1619,48 @@
+     // -------------------------------------------------
+ 
+     void parseXdc(std::istream &file);
++
++    // Partial reconfiguration (pr.cc). pr_mode 1 is a static build, which keeps
++    // out of the region; 2 is a module build, which keeps inside it.
++    struct PrPblock
++    {
++        std::string name;
++        std::vector<std::string> ranges, cells;
++        dict<std::string, std::string> props;
++    };
++    struct PrPin
++    {
++        IdString port;
++        bool in, clock;
++        WireId wire;
++    };
++    std::vector<PrPblock> pr_pblocks;
++    int pr_mode = 0;
++    std::vector<uint8_t> pr_owned; // per tile: 1 = the region owns it
++    std::array<int, 4> pr_box{};   // x0, y0, x1, y1 of the owned tiles
++    std::string pr_pblock;
++    std::vector<std::string> pr_ranges;
++    IdString pr_plug;
++    std::vector<PrPin> pr_pins;
++    pool<IdString> pr_clock_pins;
++    pool<WireId> pr_blocked; // module build: wires static already uses
++    bool prTileOk(int32_t tile) const { return (pr_owned[tile] != 0) == (pr_mode == 2); }
++    bool prPipOk(PipId pip) const
++    {
++        return !pr_mode || (prTileOk(pip.tile) && !(pr_mode == 2 && pr_blocked.count(getPipDstWire(pip))));
++    }
++    std::string prTileType(int x, int y) const;
++    void prComputeRegion(const std::vector<std::string> &ranges);
++    std::vector<int> prWireTiles(WireId w) const;
++    bool prWireTouchesRegion(WireId w) const;
++    void prFindCrossings(std::vector<WireId> &into, std::vector<WireId> &outof, std::vector<WireId> &clock) const;
++    void prSetupStatic();
++    void prSetupModule(const std::string &file);
++    void prConstrainCells();
++    void prWritePins(const std::string &file);
++    std::vector<std::string> prXdcNames(const std::string &s) const;
++    PrPblock &prPblock(const std::string &target, int lineno);
++    bool prXdcCommand(const std::vector<std::string> &args, int lineno);
+     mutable dict<std::string, std::string> pin_to_site;
+     std::string getPackagePinSite(const std::string &pin) const;
+     std::string getBelPackagePin(BelId bel) const;
+--- xilinx/arch.cc.orig
++++ xilinx/arch.cc
+@@ -663,6 +663,7 @@
+ 
+ bool Arch::place()
+ {
++    prConstrainCells();
+     std::string placer = str_or_default(settings, id_placer, defaultPlacer);
+ 
+     if (placer == "heap") {
+@@ -781,6 +782,10 @@
+         else if (clk_net->users.entries() == 1 && (*clk_net->users.begin()).cell->type == id_PLLE2_ADV_PLLE2_ADV &&
+                  (*clk_net->users.begin()).port == id_CLKIN1)
+             is_global = true;
++        // A module build's clock arrives on a partition pin that is an HDISTR
++        // track, so it is routed the same way, down through the leaf buffers.
++        if (pr_mode == 2 && clk_net->driver.cell->isPseudo() && pr_clock_pins.count(clk_net->driver.port))
++            is_global = true;
+         if (!is_global)
+             continue;
+ 
+@@ -847,6 +852,12 @@
+             }
+             if (dest == WireId()) {
+                 log_info("            failed to find a route using dedicated resources.\n");
++                // A partition-pin clock has no fallback: router2 would put it on
++                // general routing, and the module build would pass with a clock
++                // that never reaches its leaf buffers.
++                if (pr_mode != 0 && (clk_net->driver.cell->isPseudo() || usr.cell->isPseudo()))
++                    log_error("PR: clock '%s' cannot reach %s.%s through the clock network\n",
++                              clk_net->name.c_str(this), usr.cell->name.c_str(this), usr.port.c_str(this));
+                 if (clk_net->users.entries() == 1 && (*clk_net->users.begin()).cell->type == id_PLLE2_ADV_PLLE2_ADV &&
+                     (*clk_net->users.begin()).port == id_CLKIN1) {
+                     // Due to some missing pips, currently special case more lenient solution
+--- xilinx/main.cc.orig
++++ xilinx/main.cc
+@@ -50,6 +50,12 @@
+     specific.add_options()("chipdb", po::value<std::string>(), "name of chip database binary");
+     specific.add_options()("xdc", po::value<std::vector<std::string>>(), "XDC-style constraints file");
+     specific.add_options()("fasm", po::value<std::string>(), "fasm bitstream file to write");
++    specific.add_options()("pr-static", "partial reconfiguration: build the static design around the "
++                                        "HD.RECONFIGURABLE cell, keeping out of its pblock");
++    specific.add_options()("pr-pins", po::value<std::string>(),
++                           "with --pr-static: write the partition pins file a module build reads");
++    specific.add_options()("pr-module", po::value<std::string>(),
++                           "partial reconfiguration: build one module inside the region of this pins file");
+ 
+     return specific;
+ }
+@@ -60,6 +66,8 @@
+         std::string filename = vm["fasm"].as<std::string>();
+         ctx->writeFasm(filename);
+     }
++    if (vm.count("pr-pins"))
++        ctx->prWritePins(vm["pr-pins"].as<std::string>());
+ }
+ 
+ std::unique_ptr<Context> UspCommandHandler::createContext(dict<std::string, Property> &values)
+@@ -83,6 +91,15 @@
+             ctx->parseXdc(in);
+         }
+     }
++    if (vm.count("pr-static") && vm.count("pr-module"))
++        log_error("--pr-static and --pr-module are two different builds\n");
++    if (vm.count("pr-static")) {
++        ctx->prSetupStatic();
++        ctx->pr_mode = 1;
++    } else if (vm.count("pr-module")) {
++        ctx->prSetupModule(vm["pr-module"].as<std::string>());
++        ctx->pr_mode = 2;
++    }
+ }
+ 
+ int main(int argc, char *argv[])
+--- xilinx/xdc.cc.orig
++++ xilinx/xdc.cc
+@@ -84,6 +84,16 @@
+         auto split = split_to_args(str, false);
+         if (split.size() < 1)
+             log_error("failed to parse target (on line %d)\n", lineno);
++        if (split.front() == "get_cells") {
++            // Cell names, as Studio's pblocks name the reconfigurable cell.
++            for (auto &n : prXdcNames("[" + str + "]")) {
++                if (cells.count(id(n)))
++                    tgt_cells.push_back(cells.at(id(n)).get());
++                else
++                    log_warning("no cell named '%s' (on line %d)\n", n.c_str(), lineno);
++            }
++            return tgt_cells;
++        }
+         if (split.front() != "get_ports")
+             log_error("targets other than 'get_ports' are not supported (on line %d)\n", lineno);
+         if (split.size() < 2)
+@@ -126,6 +136,8 @@
+         if (arguments.empty())
+             continue;
+         std::string &cmd = arguments.front();
++        if (prXdcCommand(arguments, lineno))
++            continue;
+         if (cmd == "set_property") {
+             std::vector<std::pair<std::string, std::string>> arg_pairs;
+             if (arguments.size() != 4)
+--- xilinx/fasm.cc.orig
++++ xilinx/fasm.cc
+@@ -1193,7 +1193,8 @@
+     {
+         std::set<int> used_logic_tiles;
+         for (auto &cell : ctx->cells) {
+-            if (ctx->isLogicTile(cell.second->bel))
++            // A partial-reconfiguration RegionPlug is a cell with no bel.
++            if (cell.second->bel != BelId() && ctx->isLogicTile(cell.second->bel))
+                 used_logic_tiles.insert(cell.second->bel.tile);
+         }
+         for (int tile : used_logic_tiles) {
+@@ -2282,6 +2283,12 @@
+             NetInfo *ni = net.second.get();
+             for (auto &w : ni->wires) {
+                 WireId wire = w.first;
++                // A module build's partition pins are static's nodes; the
++                // static build writes their bits.
++                if (ctx->pr_mode == 2 &&
++                    std::any_of(ctx->pr_pins.begin(), ctx->pr_pins.end(),
++                                [&](const Arch::PrPin &p) { return p.wire == wire; }))
++                    continue;
+                 auto visit = [&](int tile, int index) {
+                     if (tile < 0 || tile >= ctx->chip_info->num_tiles)
+                         return;
+@@ -2358,6 +2365,13 @@
+ 
+ } // namespace
+ 
++// For pr.cc: a module build must not bind a node whose USED bit lands outside
++// its region, because the partial would not carry that bit.
++bool fasm_usp_wire_used_feature(const std::string &tile_type, const std::string &wire)
++{
++    return FasmBackend::usp_wire_used_feature(tile_type, wire);
++}
++
+ void Arch::writeFasm(const std::string &filename)
+ {
+     std::ofstream out(filename);
+--- /dev/null
++++ xilinx/pr.cc
+@@ -0,0 +1,702 @@
++/*
++ *  nextpnr -- Next Generation Place and Route
++ *
++ *  Partial reconfiguration (UltraScale+ first), after AMD UG909.
++ *
++ *  Two kinds of build share one region:
++ *
++ *  --pr-static     The whole design with the reconfigurable cell left as a
++ *                  black box. The box becomes a RegionPlug: one pin per port,
++ *                  each on an interconnect node that crosses the region's edge
++ *                  (UG909's "partition pin"). No static cell is placed in the
++ *                  region and no static pip is set there. --pr-pins writes the
++ *                  pins, the region and every wire static uses inside it.
++ *  --pr-module F   One reconfigurable module, synthesised as its own top. Its
++ *                  ports become the same RegionPlug, read back from F. Every
++ *                  cell and pip stays inside the region; wires static uses are
++ *                  blocked.
++ *
++ *  So a module never meets the static netlist: the pins file is the whole
++ *  contract between the builds. Clocks cross on the clock region's HDISTR
++ *  tracks (UG909: "pre-routed to every clock region in which the RP owns
++ *  sites"); data crosses on general routing nodes.
++ *
++ *  This file writes no bitstream. Merging static and module frames into a
++ *  partial is a separate step.
++ */
++
++#include <algorithm>
++#include <fstream>
++#include <regex>
++#include <boost/algorithm/string.hpp>
++#include "json11.hpp"
++#include "log.h"
++#include "nextpnr.h"
++
++NEXTPNR_NAMESPACE_BEGIN
++
++namespace {
++
++// General routing nodes: the only kind a data partition pin may sit on. Both
++// sides can reach them, and they carry no site or clock function.
++bool pr_general_intent(int32_t intent)
++{
++    return intent == ID_NODE_SINGLE || intent == ID_NODE_DOUBLE || intent == ID_NODE_HQUAD || intent == ID_NODE_VQUAD ||
++           intent == ID_NODE_HLONG || intent == ID_NODE_VLONG;
++}
++
++bool pr_true(const std::string &v) { return v == "1" || v == "true" || v == "TRUE" || v == "True"; }
++
++struct SiteRange
++{
++    std::string type;
++    int x0, y0, x1, y1;
++};
++
++// "SLICE_X0Y60:SLICE_X9Y119" (or a single site) -> type SLICE and the box.
++bool pr_parse_range(const std::string &s, SiteRange &r)
++{
++    static const std::regex site_re("^([A-Z0-9]+(?:_[A-Z0-9]+)*?)_X([0-9]+)Y([0-9]+)$");
++    auto colon = s.find(':');
++    std::string a = s.substr(0, colon), b = colon == std::string::npos ? a : s.substr(colon + 1);
++    std::smatch ma, mb;
++    if (!std::regex_match(a, ma, site_re) || !std::regex_match(b, mb, site_re) || ma[1] != mb[1])
++        return false;
++    r.type = ma[1];
++    r.x0 = std::stoi(ma[2]), r.y0 = std::stoi(ma[3]);
++    r.x1 = std::stoi(mb[2]), r.y1 = std::stoi(mb[3]);
++    if (r.x0 > r.x1)
++        std::swap(r.x0, r.x1);
++    if (r.y0 > r.y1)
++        std::swap(r.y0, r.y1);
++    return true;
++}
++
++// A site name's type and coordinates: "SLICE_X12Y34" -> SLICE, 12, 34.
++bool pr_parse_site(const char *name, std::string &type, int &x, int &y)
++{
++    std::string s(name);
++    auto xp = s.rfind("_X");
++    if (xp == std::string::npos)
++        return false;
++    auto yp = s.find('Y', xp);
++    if (yp == std::string::npos)
++        return false;
++    type = s.substr(0, xp);
++    try {
++        x = std::stoi(s.substr(xp + 2, yp - xp - 2));
++        y = std::stoi(s.substr(yp + 1));
++    } catch (...) {
++        return false;
++    }
++    return true;
++}
++
++} // namespace
++
++std::string Arch::prTileType(int x, int y) const
++{
++    if (x < 0 || y < 0 || x >= chip_info->width || y >= chip_info->height)
++        return "NULL";
++    auto &ti = chip_info->tile_insts[y * chip_info->width + x];
++    return IdString(chip_info->tile_types[ti.type].type).str(this);
++}
++
++// Site ranges -> owned tiles. The box around the requested sites is snapped to
++// whole programmable units (UG909 ch. 7, "Automatic Adjustments for PU"): an
++// interconnect column is owned only if the columns on both sides of it are in
++// the box, a CLB or interface column only with its interconnect column, and a
++// block RAM / DSP column only with its interface column. Columns that fail are
++// dropped, as SNAPPING_MODE drops them, and logged.
++void Arch::prComputeRegion(const std::vector<std::string> &ranges)
++{
++    std::vector<SiteRange> rs;
++    for (auto &s : ranges) {
++        SiteRange r;
++        if (!pr_parse_range(s, r))
++            log_error("PR: cannot read pblock range '%s'; use site ranges such as SLICE_X0Y60:SLICE_X9Y119\n",
++                      s.c_str());
++        rs.push_back(r);
++    }
++    const int W = chip_info->width, H = chip_info->height;
++    int bx0 = W, by0 = H, bx1 = -1, by1 = -1;
++    for (int t = 0; t < chip_info->num_tiles; t++) {
++        auto &ti = chip_info->tile_insts[t];
++        for (int s = 0; s < ti.num_sites; s++) {
++            std::string type;
++            int sx, sy;
++            if (!pr_parse_site(ti.site_insts[s].name.get(), type, sx, sy))
++                continue;
++            for (auto &r : rs) {
++                if (r.type != type || sx < r.x0 || sx > r.x1 || sy < r.y0 || sy > r.y1)
++                    continue;
++                int x = t % W, y = t / W;
++                std::string tt = IdString(chip_info->tile_types[ti.type].type).str(this);
++                // A block RAM or DSP tile sits on the bottom row of the five
++                // interconnect rows it uses (the rows above it are NULL).
++                int tall = (boost::starts_with(tt, "BRAM") || boost::starts_with(tt, "DSP")) ? 4
++                           : boost::starts_with(tt, "URAM")                                 ? 14
++                                                                                            : 0;
++                bx0 = std::min(bx0, x), bx1 = std::max(bx1, x);
++                by0 = std::min(by0, y - tall), by1 = std::max(by1, y);
++            }
++        }
++    }
++    if (bx1 < 0)
++        log_error("PR: the pblock ranges name no site on this device\n");
++
++    auto col_type = [&](int x) {
++        for (int y = by0; y <= by1; y++) {
++            std::string tt = prTileType(x, y);
++            if (!boost::starts_with(tt, "NULL") && !boost::starts_with(tt, "RCLK"))
++                return tt;
++        }
++        return std::string("NULL");
++    };
++    auto in_box = [&](int x) { return x >= bx0 && x <= bx1; };
++    auto is_int = [&](int x) { return in_box(x) && col_type(x) == "INT"; };
++    auto is_intf = [&](int x) { return in_box(x) && boost::starts_with(col_type(x), "INT_INTF"); };
++    auto is_cle = [&](int x) { return in_box(x) && boost::starts_with(col_type(x), "CLE"); };
++    auto is_hard = [&](int x) {
++        std::string t = col_type(x);
++        return in_box(x) && (boost::starts_with(t, "BRAM") || boost::starts_with(t, "DSP") ||
++                             boost::starts_with(t, "URAM"));
++    };
++    std::vector<char> own(W + 2, 0);
++    for (int x = bx0; x <= bx1; x++)
++        if (is_int(x) && (is_cle(x - 1) || is_intf(x - 1)) && (is_cle(x + 1) || is_intf(x + 1)))
++            own[x] = 1;
++    for (int x = bx0; x <= bx1; x++)
++        if (is_cle(x) || is_intf(x))
++            own[x] = (is_int(x - 1) && own[x - 1]) || (is_int(x + 1) && own[x + 1]);
++    for (int x = bx0; x <= bx1; x++)
++        if (is_hard(x))
++            own[x] = (is_intf(x - 1) && own[x - 1]) || (is_intf(x + 1) && own[x + 1]);
++
++    pr_owned.assign(chip_info->num_tiles, 0);
++    pr_box = {W, H, -1, -1};
++    std::string dropped;
++    int ncols = 0;
++    for (int x = bx0; x <= bx1; x++) {
++        std::string t = col_type(x);
++        if (!own[x]) {
++            if (t != "NULL")
++                dropped += stringf(" %d(%s)", x, t.c_str());
++            continue;
++        }
++        ncols++;
++        pr_box[0] = std::min(pr_box[0], x), pr_box[2] = std::max(pr_box[2], x);
++        for (int y = by0; y <= by1; y++)
++            pr_owned[y * W + x] = 1;
++    }
++    if (ncols == 0)
++        log_error("PR: no whole programmable unit fits in the pblock; widen it by one CLB on each side\n");
++    pr_box[1] = by0, pr_box[3] = by1;
++
++    dict<std::string, int> sites;
++    for (int t = 0; t < chip_info->num_tiles; t++) {
++        if (!pr_owned[t])
++            continue;
++        auto &ti = chip_info->tile_insts[t];
++        for (int s = 0; s < ti.num_sites; s++) {
++            std::string type;
++            int sx, sy;
++            if (pr_parse_site(ti.site_insts[s].name.get(), type, sx, sy))
++                sites[type]++;
++        }
++    }
++    log_info("PR: region owns tile columns %d..%d, rows %d..%d (%d columns)\n", pr_box[0], pr_box[2], pr_box[1],
++             pr_box[3], ncols);
++    for (auto &s : sites)
++        if (s.first == "SLICE" || s.first == "RAMB18" || s.first == "RAMB36" || s.first == "DSP48E2" ||
++            s.first == "URAM288")
++            log_info("PR:     %5d %s\n", s.second, s.first.c_str());
++    if (!dropped.empty())
++        log_info("PR: dropped by programmable-unit snapping (column(type)):%s\n", dropped.c_str());
++}
++
++// Every tile a wire touches: a node spans several, a tile wire only its own.
++std::vector<int> Arch::prWireTiles(WireId w) const
++{
++    std::vector<int> out;
++    if (w.tile != -1) {
++        out.push_back(w.tile);
++        return out;
++    }
++    auto &node = chip_info->nodes[w.index];
++    for (int i = 0; i < node.num_tile_wires; i++)
++        out.push_back(node.tile_wires[i].tile);
++    return out;
++}
++
++bool Arch::prWireTouchesRegion(WireId w) const
++{
++    for (int t : prWireTiles(w))
++        if (pr_owned[t])
++            return true;
++    return false;
++}
++
++// Nodes that cross the region's edge, in tile order (row-major), so both
++// builds and every rerun see the same list.
++//   into:  general routing node driven from a static tile, read in the region
++//   outof: general routing node driven in the region, read in a static tile
++//   clock: an HDISTR track driven from a static tile, feeding a leaf clock
++//          buffer in the region's RCLK row
++void Arch::prFindCrossings(std::vector<WireId> &into, std::vector<WireId> &outof, std::vector<WireId> &clock) const
++{
++    pool<WireId> seen_src, seen_dst;
++    for (int t = 0; t < chip_info->num_tiles; t++) {
++        if (!pr_owned[t])
++            continue;
++        auto &tt = chip_info->tile_types[chip_info->tile_insts[t].type];
++        std::string tn = IdString(tt.type).str(this);
++        bool is_int = tn == "INT", is_rclk = boost::starts_with(tn, "RCLK");
++        if (!is_int && !is_rclk)
++            continue;
++        for (int i = 0; i < tt.num_pips; i++) {
++            PipId p;
++            p.tile = t;
++            p.index = i;
++            WireId s = getPipSrcWire(p), d = getPipDstWire(p);
++            if (seen_src.insert(s).second) {
++                int si = wireIntent(s);
++                if ((is_int && pr_general_intent(si)) || (is_rclk && si == ID_NODE_GLOBAL_HDISTR)) {
++                    for (auto up : getPipsUphill(s))
++                        if (!pr_owned[up.tile]) {
++                            (si == ID_NODE_GLOBAL_HDISTR ? clock : into).push_back(s);
++                            break;
++                        }
++                }
++            }
++            if (is_int && seen_dst.insert(d).second && pr_general_intent(wireIntent(d))) {
++                for (auto dn : getPipsDownhill(d))
++                    if (!pr_owned[dn.tile]) {
++                        outof.push_back(d);
++                        break;
++                    }
++            }
++        }
++    }
++}
++
++namespace {
++bool pr_is_clock_driver(const Context *ctx, const NetInfo *net)
++{
++    if (!net || !net->driver.cell)
++        return false;
++    static const std::vector<std::string> bufs = {"BUFG",    "BUFGCE",     "BUFGCTRL", "BUFG_PS",
++                                                  "BUFGMUX", "BUFGCE_DIV", "BUFG_GT"};
++    std::string t = net->driver.cell->type.str(ctx);
++    return std::find(bufs.begin(), bufs.end(), t) != bufs.end();
++}
++
++// Spread n picks evenly over the candidate list, skipping any already taken.
++WireId pr_pick(std::vector<WireId> &c, int k, int n, pool<WireId> &used)
++{
++    size_t idx = size_t((2 * size_t(k) + 1) * c.size() / (2 * size_t(n)));
++    for (size_t tries = 0; tries < c.size(); tries++, idx = (idx + 1) % c.size())
++        if (used.insert(c[idx]).second)
++            return c[idx];
++    return WireId();
++}
++} // namespace
++
++void Arch::prSetupStatic()
++{
++    CellInfo *rp = nullptr;
++    for (auto &c : cells) {
++        auto a = c.second->attrs.find(id("HD.RECONFIGURABLE"));
++        if (a == c.second->attrs.end() || !pr_true(a->second.as_string()))
++            continue;
++        if (rp)
++            log_error("PR: cells '%s' and '%s' are both HD.RECONFIGURABLE; one region per build for now\n",
++                      nameOf(rp), nameOf(c.second.get()));
++        rp = c.second.get();
++    }
++    if (!rp)
++        log_error("PR: --pr-static needs one cell marked HD.RECONFIGURABLE in the XDC\n");
++    const PrPblock *pb = nullptr;
++    for (auto &p : pr_pblocks)
++        for (auto &cn : p.cells)
++            if (cn == rp->name.str(this))
++                pb = &p;
++    if (!pb || pb->ranges.empty())
++        log_error("PR: '%s' is not in a pblock with site ranges (create_pblock / resize_pblock / "
++                  "add_cells_to_pblock)\n",
++                  nameOf(rp));
++    pr_pblock = pb->name;
++    pr_ranges = pb->ranges;
++    log_info("PR: static build; '%s' (%s) is reconfigurable, in %s\n", nameOf(rp), rp->type.c_str(this),
++             pr_pblock.c_str());
++    prComputeRegion(pr_ranges);
++
++    struct Port
++    {
++        IdString name;
++        bool in;
++        NetInfo *net;
++        bool clock;
++    };
++    std::vector<Port> ports;
++    for (auto &p : rp->ports) {
++        if (!p.second.net)
++            continue;
++        if (p.second.type == PORT_INOUT)
++            log_error("PR: port '%s' of '%s' is inout; a partition pin carries one direction\n", p.first.c_str(this),
++                      nameOf(rp));
++        bool in = p.second.type == PORT_IN;
++        ports.push_back({p.first, in, p.second.net, in && pr_is_clock_driver(getCtx(), p.second.net)});
++    }
++    std::sort(ports.begin(), ports.end(),
++              [&](const Port &a, const Port &b) { return a.name.str(this) < b.name.str(this); });
++
++    IdString rpname = rp->name;
++    for (auto &p : ports)
++        rp->disconnectPort(p.name);
++    cells.erase(rpname);
++
++    std::vector<WireId> into, outof, clock;
++    prFindCrossings(into, outof, clock);
++    int n_in = 0, n_out = 0, n_clk = 0;
++    for (auto &p : ports)
++        (p.clock ? n_clk : p.in ? n_in : n_out)++;
++    log_info("PR: %d data in, %d data out, %d clock ports; edge nodes: %d in, %d out, %d HDISTR\n", n_in, n_out, n_clk,
++             int(into.size()), int(outof.size()), int(clock.size()));
++    if (n_in > int(into.size()) || n_out > int(outof.size()))
++        log_error("PR: not enough edge nodes for the ports; make the region bigger\n");
++    if (n_clk > int(clock.size()))
++        log_error("PR: no HDISTR track reaches the region; it must include its clock region's RCLK row\n");
++    if (n_clk > 0) {
++        // One HDISTR pin per clock reaches one clock region's leaf buffers.
++        int rclk_rows = 0;
++        for (int y = pr_box[1]; y <= pr_box[3]; y++)
++            for (int x = pr_box[0]; x <= pr_box[2]; x++)
++                if (pr_owned[y * chip_info->width + x] && boost::starts_with(prTileType(x, y), "RCLK")) {
++                    rclk_rows++;
++                    break;
++                }
++        if (rclk_rows > 1)
++            log_error("PR: a clock crosses into a region spanning %d clock regions; one clock region tall is "
++                      "supported for now\n",
++                      rclk_rows);
++    }
++    for (auto &p : pr_pblocks)
++        if (p.name != pr_pblock)
++            log_warning("PR: pblock '%s' has no effect; only the reconfigurable cell's pblock is used\n",
++                        p.name.c_str());
++
++    pr_plug = rpname;
++    createRegionPlug(rpname, id("PR_PLUG"), Loc((pr_box[0] + pr_box[2]) / 2, (pr_box[1] + pr_box[3]) / 2, 0));
++    pool<WireId> used;
++    int k_in = 0, k_out = 0, k_clk = 0;
++    for (auto &p : ports) {
++        WireId w = p.clock ? pr_pick(clock, k_clk++, n_clk, used)
++                   : p.in  ? pr_pick(into, k_in++, n_in, used)
++                           : pr_pick(outof, k_out++, n_out, used);
++        if (w == WireId())
++            log_error("PR: ran out of edge nodes at port '%s'\n", p.name.c_str(this));
++        addPlugPin(rpname, p.name, p.in ? PORT_IN : PORT_OUT, w);
++        connectPort(p.net->name, rpname, p.name);
++        pr_pins.push_back({p.name, p.in, p.clock, w});
++        log_info("PR:     %-4s %-24s %s\n", p.clock ? "clk" : p.in ? "in" : "out", p.name.c_str(this),
++                 nameOfWire(w));
++    }
++}
++
++// getWireByName gives the tile wire named; the router and the binding maps
++// key on the node's canonical id, so a pin left as a tile wire is a wire
++// nothing ever looks up (the first module build bound the clock pin that way
++// and router2 then failed a dict lookup on it).
++bool fasm_usp_wire_used_feature(const std::string &tile_type, const std::string &wire); // fasm.cc
++
++static WireId pr_wire_by_name(Arch *arch, const std::string &name)
++{
++    WireId w = arch->getWireByName(IdStringList::parse(arch->getCtx(), name));
++    if (w == WireId())
++        log_error("PR: no wire named '%s' on this device\n", name.c_str());
++    return w.tile == -1 ? w : canonicalWireId(arch->chip_info, w.tile, w.index);
++}
++
++void Arch::prSetupModule(const std::string &file)
++{
++    std::ifstream f(file);
++    if (!f)
++        log_error("PR: cannot open pins file '%s'\n", file.c_str());
++    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++    std::string err;
++    json11::Json j = json11::Json::parse(text, err);
++    if (!err.empty() || j["format"].string_value() != "nextpnr-xilinx-pr-pins/1")
++        log_error("PR: '%s' is not a pins file from --pr-pins (%s)\n", file.c_str(), err.c_str());
++    if (j["device"].string_value() != chip_info->name.get())
++        log_error("PR: pins file is for '%s', this chipdb is '%s'\n", j["device"].string_value().c_str(),
++                  chip_info->name.get());
++    pr_pblock = j["pblock"].string_value();
++    for (auto &r : j["ranges"].array_items())
++        pr_ranges.push_back(r.string_value());
++    log_info("PR: module build for %s\n", pr_pblock.c_str());
++    prComputeRegion(pr_ranges);
++    for (int i = 0; i < 4; i++)
++        if (j["box"][i].int_value() != pr_box[i])
++            log_error("PR: the region came out different from the static build's; same chipdb and nextpnr?\n");
++
++    dict<std::string, json11::Json> pins;
++    for (auto &p : j["pins"].array_items())
++        pins[p["port"].string_value()] = p;
++    pr_plug = id(j["plug"].string_value());
++    createRegionPlug(pr_plug, id("PR_PLUG"), Loc((pr_box[0] + pr_box[2]) / 2, (pr_box[1] + pr_box[3]) / 2, 0));
++
++    std::vector<IdString> io;
++    for (auto &c : cells)
++        if (c.second->type.in(id("$nextpnr_ibuf"), id("$nextpnr_obuf"), id("$nextpnr_iobuf")))
++            io.push_back(c.first);
++    pool<std::string> seen;
++    for (IdString name : io) {
++        CellInfo *ci = cells.at(name).get();
++        std::string port = name.str(this);
++        if (ci->type == id("$nextpnr_iobuf"))
++            log_error("PR: module port '%s' is inout\n", port.c_str());
++        auto pi = pins.find(port);
++        if (pi == pins.end())
++            log_error("PR: module port '%s' has no partition pin; the static build's black box has no such port\n",
++                      port.c_str());
++        bool in = ci->type == id("$nextpnr_ibuf");
++        if (in != (pi->second["dir"].string_value() == "in"))
++            log_error("PR: module port '%s' runs the other way in the static build\n", port.c_str());
++        NetInfo *net = in ? ci->getPort(id("O")) : ci->getPort(id("I"));
++        ci->disconnectPort(in ? id("O") : id("I"));
++        cells.erase(name);
++        WireId w = pr_wire_by_name(this, (pi->second["wire"].string_value()));
++        if (!net)
++            continue;
++        seen.insert(port);
++        addPlugPin(pr_plug, id(port), in ? PORT_OUT : PORT_IN, w);
++        connectPort(net->name, pr_plug, id(port));
++        if (pi->second["clock"].bool_value())
++            pr_clock_pins.insert(id(port));
++        pr_pins.push_back({id(port), in, pi->second["clock"].bool_value(), w});
++    }
++    for (auto &p : pins) {
++        if (seen.count(p.first))
++            continue;
++        // Static drives an input pin whether or not this module reads it, and
++        // reads an output pin whether or not this module drives it.
++        if (p.second["dir"].string_value() == "out")
++            log_error("PR: the module does not drive output '%s'; static would read a floating wire\n",
++                      p.first.c_str());
++        pr_blocked.insert(pr_wire_by_name(this, (p.second["wire"].string_value())));
++    }
++    for (auto &w : j["static_wires"].array_items())
++        pr_blocked.insert(pr_wire_by_name(this, (w.string_value())));
++    // A clock node that runs out of the region can carry a WIRE.*.USED bit in
++    // a tile the partial does not rewrite. Block any node driven from inside
++    // whose USED bit (by the FASM writer's own rule) lands outside. (The first module build set a USED bit in
++    // RCLK_DSP_INTF_L_X24Y89, three columns outside.)
++    pool<WireId> pins_here;
++    for (auto &p : pr_pins)
++        pins_here.insert(p.wire);
++    int n_special = 0;
++    for (int t = 0; t < chip_info->num_tiles; t++) {
++        if (!pr_owned[t])
++            continue;
++        auto &tt = chip_info->tile_types[chip_info->tile_insts[t].type];
++        for (int i = 0; i < tt.num_pips; i++) {
++            PipId p;
++            p.tile = t;
++            p.index = i;
++            WireId d = getPipDstWire(p);
++            if (d.tile != -1 || pins_here.count(d) || pr_general_intent(wireIntent(d)) || pr_blocked.count(d))
++                continue;
++            auto &node = chip_info->nodes[d.index];
++            for (int k = 0; k < node.num_tile_wires; k++) {
++                int dt = node.tile_wires[k].tile;
++                if (pr_owned[dt])
++                    continue;
++                auto &dtt = chip_info->tile_types[chip_info->tile_insts[dt].type];
++                if (fasm_usp_wire_used_feature(IdString(dtt.type).str(this),
++                                               IdString(dtt.wire_data[node.tile_wires[k].index].name).str(this))) {
++                    pr_blocked.insert(d);
++                    if (getCtx()->debug)
++                        log_info("PR-DEBUG special %s intent %s out %s\n", nameOfWire(d),
++                                 IdString(wireIntent(d)).c_str(this), chip_info->tile_insts[dt].name.get());
++                    n_special++;
++                    break;
++                }
++            }
++        }
++    }
++    log_info("PR: %d special nodes leave the region and are blocked\n", n_special);
++    log_info("PR: %d ports on partition pins, %d wires reserved for static\n", int(pr_pins.size()),
++             int(pr_blocked.size()));
++}
++
++// Module build: keep every cell in the region. checkBelAvail already refuses
++// bels outside it; the region tells the placer where to aim.
++void Arch::prConstrainCells()
++{
++    // Called from place() in every build, so a pblock that would otherwise be
++    // read and then quietly ignored gets said out loud here.
++    if (pr_mode == 0)
++        for (auto &p : pr_pblocks)
++            log_warning("pblock '%s' has no effect: pblocks are used only by --pr-static / --pr-module\n",
++                        p.name.c_str());
++    if (pr_mode != 2)
++        return;
++    IdString rname = id("$pr_region");
++    auto r = std::make_unique<Region>();
++    r->name = rname;
++    r->constr_bels = true;
++    for (auto bel : getBels())
++        if (pr_owned[bel.tile])
++            r->bels.insert(bel);
++    region[rname] = std::move(r);
++    for (auto &c : cells)
++        if (!c.second->isPseudo() && c.second->bel == BelId())
++            c.second->region = region[rname].get();
++}
++
++void Arch::prWritePins(const std::string &file)
++{
++    if (pr_mode != 1)
++        log_error("PR: --pr-pins needs --pr-static\n");
++    json11::Json::array pins, ranges, sw;
++    pool<WireId> pin_wires;
++    for (auto &p : pr_pins) {
++        pins.push_back(json11::Json::object{{"port", p.port.str(this)},
++                                            {"dir", p.in ? "in" : "out"},
++                                            {"clock", p.clock},
++                                            {"wire", nameOfWire(p.wire)}});
++        pin_wires.insert(p.wire);
++    }
++    for (auto &r : pr_ranges)
++        ranges.push_back(r);
++    // Every wire static uses that reaches into the region. The module build
++    // blocks them: a node static drives from outside must not get a second
++    // driver from inside.
++    std::vector<std::string> names;
++    for (auto &n : nets)
++        for (auto &w : n.second->wires)
++            if (!pin_wires.count(w.first) && prWireTouchesRegion(w.first))
++                names.push_back(nameOfWire(w.first));
++    std::sort(names.begin(), names.end());
++    names.erase(std::unique(names.begin(), names.end()), names.end());
++    for (auto &n : names)
++        sw.push_back(n);
++    json11::Json j = json11::Json::object{{"format", "nextpnr-xilinx-pr-pins/1"},
++                                          {"device", chip_info->name.get()},
++                                          {"pblock", pr_pblock},
++                                          {"ranges", ranges},
++                                          {"box", json11::Json::array{pr_box[0], pr_box[1], pr_box[2], pr_box[3]}},
++                                          {"plug", pr_plug.str(this)},
++                                          {"pins", pins},
++                                          {"static_wires", sw}};
++    std::ofstream out(file);
++    if (!out)
++        log_error("PR: cannot write '%s'\n", file.c_str());
++    out << j.dump() << "\n";
++    log_info("PR: wrote %d partition pins and %d static wires to %s\n", int(pins.size()), int(sw.size()),
++             file.c_str());
++}
++
++namespace {
++// "[get_cells [list a b]]", "{a b}", "[get_pblocks p]", "a" -> the names in it.
++void pr_names(const std::string &s, std::vector<std::string> &out)
++{
++    std::string str = s;
++    if (str.size() >= 2 && ((str.front() == '[' && str.back() == ']') || (str.front() == '{' && str.back() == '}')))
++        str = str.substr(1, str.size() - 2);
++    std::vector<std::string> toks;
++    std::string buf;
++    int depth = 0;
++    for (char c : str) {
++        if (c == '[' || c == '{')
++            depth++;
++        if (c == ']' || c == '}')
++            depth--;
++        if (std::isspace(c) && depth == 0) {
++            if (!buf.empty())
++                toks.push_back(buf);
++            buf.clear();
++        } else
++            buf += c;
++    }
++    if (!buf.empty())
++        toks.push_back(buf);
++    for (size_t i = 0; i < toks.size(); i++) {
++        const std::string &t = toks[i];
++        if (i == 0 && (t == "get_cells" || t == "get_pblocks" || t == "get_ports" || t == "list"))
++            continue;
++        if (t.front() == '-')
++            continue;
++        if (t.front() == '[' || t.front() == '{')
++            pr_names(t, out);
++        else
++            out.push_back(t.front() == '"' && t.size() >= 2 ? t.substr(1, t.size() - 2) : t);
++    }
++}
++} // namespace
++
++std::vector<std::string> Arch::prXdcNames(const std::string &s) const
++{
++    std::vector<std::string> out;
++    pr_names(s, out);
++    return out;
++}
++
++Arch::PrPblock &Arch::prPblock(const std::string &target, int lineno)
++{
++    auto names = prXdcNames(target);
++    if (names.size() != 1)
++        log_error("expected one pblock (on line %d)\n", lineno);
++    for (auto &p : pr_pblocks)
++        if (p.name == names[0])
++            return p;
++    log_error("pblock '%s' was not created (on line %d)\n", names[0].c_str(), lineno);
++    NPNR_ASSERT_FALSE("unreachable");
++}
++
++// The UG909 floorplanning commands. Returns false for anything else.
++bool Arch::prXdcCommand(const std::vector<std::string> &a, int lineno)
++{
++    const std::string &cmd = a.front();
++    if (cmd == "create_pblock") {
++        if (a.size() != 2)
++            log_error("expected 'create_pblock <name>' (on line %d)\n", lineno);
++        pr_pblocks.emplace_back();
++        pr_pblocks.back().name = a[1];
++        return true;
++    }
++    if (cmd == "resize_pblock") {
++        if (a.size() < 4 || a[2] != "-add")
++            log_error("expected 'resize_pblock [get_pblocks <name>] -add {<ranges>}' (on line %d)\n", lineno);
++        PrPblock &pb = prPblock(a[1], lineno);
++        for (size_t i = 3; i < a.size(); i++)
++            for (auto &r : prXdcNames(a[i])) {
++                if (boost::starts_with(r, "CLOCKREGION_"))
++                    log_error("CLOCKREGION ranges are not supported yet; give site ranges (on line %d)\n", lineno);
++                pb.ranges.push_back(r);
++            }
++        return true;
++    }
++    if (cmd == "add_cells_to_pblock") {
++        if (a.size() != 3)
++            log_error("expected 'add_cells_to_pblock [get_pblocks <name>] [get_cells ...]' (on line %d)\n", lineno);
++        PrPblock &pb = prPblock(a[1], lineno);
++        for (auto &c : prXdcNames(a[2]))
++            pb.cells.push_back(c);
++        return true;
++    }
++    if (cmd == "set_property" && a.size() == 4 && boost::starts_with(a[3], "[get_pblocks")) {
++        PrPblock &pb = prPblock(a[3], lineno);
++        pb.props[a[1]] = a[2];
++        // US+ applies both always (UG909 ch. 7); CONTAIN_ROUTING is what this
++        // flow does anyway, with no expansion.
++        if (a[1] != "SNAPPING_MODE" && a[1] != "RESET_AFTER_RECONFIG" && a[1] != "CONTAIN_ROUTING" &&
++            a[1] != "EXCLUDE_PLACEMENT")
++            log_warning("pblock property '%s' is ignored (on line %d)\n", a[1].c_str(), lineno);
++        return true;
++    }
++    return false;
++}
++
++NEXTPNR_NAMESPACE_END
